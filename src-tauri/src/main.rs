@@ -89,6 +89,15 @@ fn create_offline_schema(connection: &Connection) -> Result<(), rusqlite::Error>
         PRAGMA journal_mode=WAL;
         PRAGMA foreign_keys=ON;
         PRAGMA busy_timeout=5000;
+        CREATE TABLE IF NOT EXISTS workspace_records (
+            scope TEXT NOT NULL, record_key TEXT NOT NULL, value_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL, PRIMARY KEY(scope,record_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_workspace_records_scope_updated
+            ON workspace_records(scope,updated_at DESC);
+        CREATE TABLE IF NOT EXISTS workspace_schema(version INTEGER NOT NULL);
+        INSERT INTO workspace_schema(version)
+            SELECT 2 WHERE NOT EXISTS (SELECT 1 FROM workspace_schema);
         CREATE TABLE IF NOT EXISTS users(scope TEXT NOT NULL, record_id TEXT NOT NULL, payload_json TEXT NOT NULL, version INTEGER NOT NULL, updated_at TEXT NOT NULL, device_id TEXT NOT NULL, PRIMARY KEY(scope,record_id));
         CREATE TABLE IF NOT EXISTS students(scope TEXT NOT NULL, record_id TEXT NOT NULL, payload_json TEXT NOT NULL, version INTEGER NOT NULL, updated_at TEXT NOT NULL, device_id TEXT NOT NULL, PRIMARY KEY(scope,record_id));
         CREATE TABLE IF NOT EXISTS crops(scope TEXT NOT NULL, record_id TEXT NOT NULL, payload_json TEXT NOT NULL, version INTEGER NOT NULL, updated_at TEXT NOT NULL, device_id TEXT NOT NULL, PRIMARY KEY(scope,record_id));
@@ -450,6 +459,30 @@ fn offline_list_records(state:State<'_,WorkspaceDb>,scope:String,entity:Option<S
 }
 
 #[tauri::command]
+fn offline_device_id(state:State<'_,WorkspaceDb>)->Result<Value,String>{
+    let connection=state.0.lock().map_err(|_|"Database lock unavailable")?;
+    let existing:Option<String>=connection.query_row(
+        "SELECT value_json FROM offline_kv WHERE store_name='device' AND row_key='installation'",
+        [],|row|row.get(0)
+    ).optional().map_err(|_|"Could not read installation device identity")?;
+    if let Some(raw)=existing {
+        let parsed:Value=serde_json::from_str(&raw).unwrap_or(Value::Null);
+        if let Some(id)=parsed.get("device_id").and_then(Value::as_str) {
+            if !id.trim().is_empty() { return Ok(json!({"deviceId":id})); }
+        }
+    }
+    let mut bytes=[0u8;16];
+    OsRng.fill_bytes(&mut bytes);
+    let id=hex::encode(bytes);
+    connection.execute(
+        "INSERT INTO offline_kv(store_name,row_key,value_json,updated_at) VALUES ('device','installation',?1,?2)
+         ON CONFLICT(store_name,row_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+        params![json!({"device_id":id}).to_string(),Utc::now().to_rfc3339()]
+    ).map_err(|_|"Could not persist installation device identity")?;
+    Ok(json!({"deviceId":id}))
+}
+
+#[tauri::command]
 fn offline_kv_get(state:State<'_,WorkspaceDb>,store_name:String,key:String)->Result<Value,String>{
     let connection=state.0.lock().map_err(|_|"Database lock unavailable")?;
     let raw:Option<String>=connection.query_row("SELECT value_json FROM offline_kv WHERE store_name=?1 AND row_key=?2",params![store_name,key],|row|row.get(0)).optional().map_err(|_|"Could not read local key/value data")?;
@@ -511,6 +544,7 @@ fn main() {
             offline_save_record,
             offline_pending_sync_batch,
             offline_pending_sync_count,
+            offline_device_id,
             offline_acknowledge_sync_batch,
             offline_fail_sync_batch,
             offline_list_records,
