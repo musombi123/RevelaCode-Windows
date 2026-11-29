@@ -115,6 +115,7 @@ fn create_offline_schema(connection: &Connection) -> Result<(), rusqlite::Error>
         CREATE TABLE IF NOT EXISTS record_history(id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, module TEXT NOT NULL, entity TEXT NOT NULL, record_id TEXT NOT NULL, payload_json TEXT NOT NULL, version INTEGER NOT NULL, archived_at TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_record_history_scope_entity_record ON record_history(scope,entity,record_id);
         CREATE TABLE IF NOT EXISTS offline_kv(store_name TEXT NOT NULL, row_key TEXT NOT NULL, value_json TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(store_name,row_key));
+        CREATE TABLE IF NOT EXISTS secure_session(entry_key TEXT PRIMARY KEY, value_text TEXT NOT NULL, updated_at TEXT NOT NULL);
         "
     )?;
     // Forward-compatible schema migration for an existing encrypted database.
@@ -521,6 +522,54 @@ fn offline_list_records(state:State<'_,WorkspaceDb>,scope:String,entity:Option<S
     Ok(json!({"items":items}))
 }
 
+fn validate_secure_session_key(key: &str) -> Result<(), String> {
+    if !matches!(key, "tokens" | "auth_snapshot" | "license") {
+        return Err("Unsupported secure-session key.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn offline_secure_session_get(
+    state: State<'_,WorkspaceDb>, key: String
+)->Result<Value,String>{
+    validate_secure_session_key(&key)?;
+    let connection=state.0.lock().map_err(|_|"Database lock unavailable")?;
+    let raw:Option<String>=connection.query_row(
+        "SELECT value_text FROM secure_session WHERE entry_key=?1",
+        params![key],|row|row.get(0)
+    ).optional().map_err(|_|"Could not read encrypted session data")?;
+    Ok(json!({"value":raw}))
+}
+
+#[tauri::command]
+fn offline_secure_session_set(
+    state: State<'_,WorkspaceDb>, key: String, value: String
+)->Result<Value,String>{
+    validate_secure_session_key(&key)?;
+    if value.len()>32768 {
+        return Err("Secure session value exceeds 32 KB.".into());
+    }
+    let connection=state.0.lock().map_err(|_|"Database lock unavailable")?;
+    connection.execute(
+        "INSERT INTO secure_session(entry_key,value_text,updated_at) VALUES (?1,?2,?3)
+         ON CONFLICT(entry_key) DO UPDATE SET value_text=excluded.value_text,updated_at=excluded.updated_at",
+        params![key,value,Utc::now().to_rfc3339()]
+    ).map_err(|_|"Could not persist encrypted session data")?;
+    Ok(json!({"saved":true}))
+}
+
+#[tauri::command]
+fn offline_secure_session_delete(
+    state: State<'_,WorkspaceDb>, key: String
+)->Result<Value,String>{
+    validate_secure_session_key(&key)?;
+    let connection=state.0.lock().map_err(|_|"Database lock unavailable")?;
+    connection.execute("DELETE FROM secure_session WHERE entry_key=?1",params![key])
+        .map_err(|_|"Could not clear encrypted session data")?;
+    Ok(json!({"saved":true}))
+}
+
 #[tauri::command]
 fn offline_device_id(state:State<'_,WorkspaceDb>)->Result<Value,String>{
     let connection=state.0.lock().map_err(|_|"Database lock unavailable")?;
@@ -616,7 +665,10 @@ fn main() {
             offline_kv_get,
             offline_kv_put,
             offline_kv_delete,
-            offline_kv_list
+            offline_kv_list,
+            offline_secure_session_get,
+            offline_secure_session_set,
+            offline_secure_session_delete
         ])
         .run(tauri::generate_context!())
         .expect("RevelaCode Desktop failed to start");
