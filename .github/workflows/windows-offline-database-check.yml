@@ -1,0 +1,29 @@
+name: Windows encrypted offline database compile check
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src-tauri/src/**"
+      - "src-tauri/Cargo.toml"
+      - "src-tauri/tauri.conf.json"
+      - ".github/workflows/windows-offline-database-check.yml"
+  push:
+    branches: [feat/sqlite-offline-outbox]
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Check Tauri desktop database commands
+        run: cargo check --manifest-path src-tauri/Cargo.toml
