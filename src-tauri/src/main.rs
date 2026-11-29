@@ -110,13 +110,28 @@ fn create_offline_schema(connection: &Connection) -> Result<(), rusqlite::Error>
         CREATE INDEX IF NOT EXISTS idx_fees_scope_created ON fees(scope,created_at);
         CREATE INDEX IF NOT EXISTS idx_inventory_scope_created ON inventory(scope,created_at);
         CREATE INDEX IF NOT EXISTS idx_transactions_scope_created ON transactions(scope,created_at);
-        CREATE TABLE IF NOT EXISTS sync_queue(event_id TEXT PRIMARY KEY, scope TEXT NOT NULL, module TEXT NOT NULL, entity TEXT NOT NULL, operation TEXT NOT NULL, record_id TEXT, device_id TEXT NOT NULL, version INTEGER NOT NULL, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS sync_queue(event_id TEXT PRIMARY KEY, scope TEXT NOT NULL, module TEXT NOT NULL, entity TEXT NOT NULL, operation TEXT NOT NULL, record_id TEXT, business_id TEXT, device_id TEXT NOT NULL, version INTEGER NOT NULL, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_sync_queue_scope_status_created ON sync_queue(scope,status,created_at);
         CREATE TABLE IF NOT EXISTS record_history(id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, module TEXT NOT NULL, entity TEXT NOT NULL, record_id TEXT NOT NULL, payload_json TEXT NOT NULL, version INTEGER NOT NULL, archived_at TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_record_history_scope_entity_record ON record_history(scope,entity,record_id);
         CREATE TABLE IF NOT EXISTS offline_kv(store_name TEXT NOT NULL, row_key TEXT NOT NULL, value_json TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(store_name,row_key));
         "
-    )
+    )?;
+    // Forward-compatible schema migration for an existing encrypted database.
+    let mut columns = connection.prepare("PRAGMA table_info(sync_queue)")?;
+    let rows = columns.query_map([], |row| row.get::<_, String>(1))?;
+    let mut has_business_id = false;
+    for column in rows {
+        if column? == "business_id" {
+            has_business_id = true;
+            break;
+        }
+    }
+    drop(columns);
+    if !has_business_id {
+        connection.execute("ALTER TABLE sync_queue ADD COLUMN business_id TEXT", [])?;
+    }
+    Ok(())
 }
 
 fn migrate_legacy_workspace(legacy_path: &Path, secure: &mut Connection) -> Result<(), String> {
@@ -321,6 +336,7 @@ fn offline_save_record(state: State<'_,WorkspaceDb>, event: Value) -> Result<Val
     let entity=text_field(&event,"entity","");
     let operation=text_field(&event,"operation","create");
     let record_id=text_field(&event,"record_id",&event_id);
+    let business_id=text_field(&event,"business_id","");
     let device_id=text_field(&event,"device_id","device-unregistered");
     let updated_at=text_field(&event,"updated_at",&Utc::now().to_rfc3339());
     let version=event.get("version").and_then(Value::as_i64).unwrap_or(1).max(1);
@@ -373,9 +389,9 @@ fn offline_save_record(state: State<'_,WorkspaceDb>, event: Value) -> Result<Val
         }
     }
     tx.execute(
-        "INSERT INTO sync_queue(event_id,scope,module,entity,operation,record_id,device_id,version,updated_at,payload_json,status,attempts,created_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'pending',0,?11)",
-        params![event_id,scope,module,entity,operation,record_id,device_id,version,updated_at,payload,Utc::now().to_rfc3339()]
+        "INSERT INTO sync_queue(event_id,scope,module,entity,operation,record_id,business_id,device_id,version,updated_at,payload_json,status,attempts,created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'pending',0,?12)",
+        params![event_id,scope,module,entity,operation,record_id,business_id,device_id,version,updated_at,payload,Utc::now().to_rfc3339()]
     ).map_err(|_|"Could not queue local sync event")?;
     tx.commit().map_err(|_|"Could not commit local record and outbox")?;
     Ok(json!({"saved":true,"event_id":event_id,"status":"pending"}))
@@ -386,11 +402,11 @@ fn offline_pending_sync_batch(state:State<'_,WorkspaceDb>,scope:String,limit:Opt
     validate_scope(&scope)?;
     let limit=limit.unwrap_or(100).clamp(1,100);
     let connection=state.0.lock().map_err(|_|"Database lock unavailable")?;
-    let mut statement=connection.prepare("SELECT event_id,module,entity,operation,record_id,device_id,version,updated_at,payload_json FROM sync_queue WHERE scope=?1 AND status='pending' ORDER BY created_at ASC LIMIT ?2").map_err(|_|"Could not prepare sync query")?;
+    let mut statement=connection.prepare("SELECT event_id,module,entity,operation,record_id,business_id,device_id,version,updated_at,payload_json FROM sync_queue WHERE scope=?1 AND status='pending' ORDER BY created_at ASC LIMIT ?2").map_err(|_|"Could not prepare sync query")?;
     let rows=statement.query_map(params![scope,limit as i64],|row|{
-        let raw:String=row.get(8)?;
+        let raw:String=row.get(9)?;
         let record:Value=serde_json::from_str(&raw).unwrap_or(Value::Null);
-        Ok(json!({"event_id":row.get::<_,String>(0)?,"module":row.get::<_,String>(1)?,"entity":row.get::<_,String>(2)?,"operation":row.get::<_,String>(3)?,"record_id":row.get::<_,String>(4)?,"device_id":row.get::<_,String>(5)?,"version":row.get::<_,i64>(6)?,"updated_at":row.get::<_,String>(7)?,"record":record}))
+        Ok(json!({"event_id":row.get::<_,String>(0)?,"module":row.get::<_,String>(1)?,"entity":row.get::<_,String>(2)?,"operation":row.get::<_,String>(3)?,"record_id":row.get::<_,String>(4)?,"business_id":row.get::<_,Option<String>>(5)?,"device_id":row.get::<_,String>(6)?,"version":row.get::<_,i64>(7)?,"updated_at":row.get::<_,String>(8)?,"record":record}))
     }).map_err(|_|"Could not query pending events")?;
     let mut items=Vec::new();
     for row in rows { items.push(row.map_err(|_|"Could not decode sync event")?); }
