@@ -338,6 +338,10 @@ fn offline_save_record(state: State<'_,WorkspaceDb>, event: Value) -> Result<Val
     let record_id=text_field(&event,"record_id",&event_id);
     let business_id=text_field(&event,"business_id","");
     let device_id=text_field(&event,"device_id","device-unregistered");
+    let sync_status=text_field(&event,"sync_status","pending");
+    if !["pending","reconciliation_required"].contains(&sync_status.as_str()) {
+        return Err("Unsupported initial sync status.".into());
+    }
     let updated_at=text_field(&event,"updated_at",&Utc::now().to_rfc3339());
     let version=event.get("version").and_then(Value::as_i64).unwrap_or(1).max(1);
     let record=event.get("record").ok_or("record is required")?;
@@ -390,8 +394,8 @@ fn offline_save_record(state: State<'_,WorkspaceDb>, event: Value) -> Result<Val
     }
     tx.execute(
         "INSERT INTO sync_queue(event_id,scope,module,entity,operation,record_id,business_id,device_id,version,updated_at,payload_json,status,attempts,created_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'pending',0,?12)",
-        params![event_id,scope,module,entity,operation,record_id,business_id,device_id,version,updated_at,payload,Utc::now().to_rfc3339()]
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,0,?13)",
+        params![event_id,scope,module,entity,operation,record_id,business_id,device_id,version,updated_at,payload,sync_status,Utc::now().to_rfc3339()]
     ).map_err(|_|"Could not queue local sync event")?;
     tx.commit().map_err(|_|"Could not commit local record and outbox")?;
     Ok(json!({"saved":true,"event_id":event_id,"status":"pending"}))
@@ -411,6 +415,49 @@ fn offline_pending_sync_batch(state:State<'_,WorkspaceDb>,scope:String,limit:Opt
     let mut items=Vec::new();
     for row in rows { items.push(row.map_err(|_|"Could not decode sync event")?); }
     Ok(json!({"items":items}))
+}
+
+#[tauri::command]
+fn offline_reconciliation_list(
+    state:State<'_,WorkspaceDb>, scope:String, limit:Option<usize>
+)->Result<Value,String>{
+    validate_scope(&scope)?;
+    let limit=limit.unwrap_or(20).clamp(1,100);
+    let connection=state.0.lock().map_err(|_|"Database lock unavailable")?;
+    let mut statement=connection.prepare(
+        "SELECT event_id,module,entity,record_id,created_at,last_error FROM sync_queue
+         WHERE scope=?1 AND status='reconciliation_required' ORDER BY created_at ASC LIMIT ?2"
+    ).map_err(|_|"Could not prepare reconciliation query")?;
+    let rows=statement.query_map(params![scope,limit as i64],|row|{
+        Ok(json!({
+            "event_id":row.get::<_,String>(0)?,
+            "module":row.get::<_,String>(1)?,
+            "entity":row.get::<_,String>(2)?,
+            "record_id":row.get::<_,Option<String>>(3)?,
+            "created_at":row.get::<_,String>(4)?,
+            "last_error":row.get::<_,Option<String>>(5)?
+        }))
+    }).map_err(|_|"Could not query reconciliation events")?;
+    let mut items=Vec::new();
+    for row in rows { items.push(row.map_err(|_|"Could not decode reconciliation event")?); }
+    Ok(json!({"items":items}))
+}
+
+#[tauri::command]
+fn offline_approve_reconciliation(
+    state:State<'_,WorkspaceDb>,scope:String,event_id:String
+)->Result<Value,String>{
+    validate_scope(&scope)?;
+    if event_id.trim().is_empty() || event_id.len()>160 {
+        return Err("Invalid reconciliation event ID.".into());
+    }
+    let connection=state.0.lock().map_err(|_|"Database lock unavailable")?;
+    let changed=connection.execute(
+        "UPDATE sync_queue SET status='pending',last_error=NULL
+         WHERE scope=?1 AND event_id=?2 AND status='reconciliation_required'",
+        params![scope,event_id]
+    ).map_err(|_|"Could not approve offline retry")?;
+    Ok(json!({"approved":changed==1}))
 }
 
 #[tauri::command]
@@ -560,6 +607,8 @@ fn main() {
             offline_save_record,
             offline_pending_sync_batch,
             offline_pending_sync_count,
+            offline_reconciliation_list,
+            offline_approve_reconciliation,
             offline_device_id,
             offline_acknowledge_sync_batch,
             offline_fail_sync_batch,
