@@ -389,6 +389,17 @@ fn offline_pending_sync_batch(state:State<'_,WorkspaceDb>,scope:String,limit:Opt
 }
 
 #[tauri::command]
+fn offline_pending_sync_count(state:State<'_,WorkspaceDb>,scope:String)->Result<Value,String>{
+    validate_scope(&scope)?;
+    let connection=state.0.lock().map_err(|_|"Database lock unavailable")?;
+    let count:i64=connection.query_row(
+        "SELECT COUNT(*) FROM sync_queue WHERE scope=?1 AND status='pending'",
+        params![scope],|row|row.get(0)
+    ).map_err(|_|"Could not count pending sync events")?;
+    Ok(json!({"count":count}))
+}
+
+#[tauri::command]
 fn offline_acknowledge_sync_batch(state:State<'_,WorkspaceDb>,scope:String,event_ids:Vec<String>)->Result<Value,String>{
     validate_scope(&scope)?;
     let mut connection=state.0.lock().map_err(|_|"Database lock unavailable")?;
@@ -499,6 +510,7 @@ fn main() {
             workspace_delete,
             offline_save_record,
             offline_pending_sync_batch,
+            offline_pending_sync_count,
             offline_acknowledge_sync_batch,
             offline_fail_sync_batch,
             offline_list_records,
